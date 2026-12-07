@@ -166,6 +166,46 @@ static int x8h7_gpio_pkt_get(struct x8h7_gpio_info *inf)
   return 0;
 }
 
+/* One reply slot and one counter are shared by every read on this
+ * peripheral. A reply that arrives after its reader's X8H7_RX_TIMEOUT has
+ * expired leaves the counter at 1, so the next read is handed the previous
+ * pin's value. Stale replies are dropped before sending. Interrupt packets
+ * are dispatched by the hook and never counted here.
+ */
+static void x8h7_gpio_pkt_flush(struct x8h7_gpio_info *inf)
+{
+  int dropped = 0;
+
+  while (inf->rx_cnt != 0) {
+    inf->rx_cnt--;
+    dropped++;
+  }
+
+  if (dropped)
+    DBG_ERROR("dropped %d stale reply/replies before asking\n", dropped);
+}
+
+#define X8H7_GPIO_REPLY_MS 1500
+
+static int x8h7_gpio_pkt_get_matching(struct x8h7_gpio_info *inf,
+                                      uint8_t opcode)
+{
+  unsigned long deadline = jiffies + msecs_to_jiffies(X8H7_GPIO_REPLY_MS);
+
+  do {
+    if (x8h7_gpio_pkt_get(inf) == 0) {
+      if ((inf->rx_pkt.peripheral == X8H7_GPIO_PERIPH) &&
+          (inf->rx_pkt.opcode == opcode))
+        return 0;
+
+      DBG_ERROR("discarding a reply for opcode %d while waiting for %d\n",
+                inf->rx_pkt.opcode, opcode);
+    }
+  } while (time_before(jiffies, deadline));
+
+  return -ETIMEDOUT;
+}
+
 static int x8h7_gpio_direction_input(struct gpio_chip *chip, unsigned offset)
 {
   struct x8h7_gpio_info  *inf = gpiochip_get_data(chip);
@@ -191,6 +231,7 @@ static int x8h7_gpio_get(struct gpio_chip *chip, unsigned offset)
 {
   struct x8h7_gpio_info  *inf = gpiochip_get_data(chip);
   uint8_t                 data[1];
+  int                     rc;
 
   DBG_PRINT("offset: %d\n", offset);
   if (offset >= inf->gc.ngpio) {
@@ -199,19 +240,26 @@ static int x8h7_gpio_get(struct gpio_chip *chip, unsigned offset)
   }
 
   data[0] = offset;
+  x8h7_gpio_pkt_flush(inf);
   x8h7_pkt_send_sync(X8H7_GPIO_PERIPH, X8H7_GPIO_OC_RD, 1, data);
-  if (x8h7_gpio_pkt_get(inf) < 0)
-    return -ETIMEDOUT;
+  rc = x8h7_gpio_pkt_get_matching(inf, X8H7_GPIO_OC_RD);
+  if (rc < 0)
+    return rc;
 
-  if ((inf->rx_pkt.peripheral == X8H7_GPIO_PERIPH) &&
-      (inf->rx_pkt.opcode == X8H7_GPIO_OC_RD) &&
-      (inf->rx_pkt.size == 2)) {
-    if (inf->rx_pkt.data[1]) {
-      inf->gpio_val |= 1 << offset;
-    } else {
-      inf->gpio_val &= ~(1 << offset);
-    }
+  /* Falling through here would return the bit cached in inf->gpio_val by
+   * an earlier read, reported as a fresh one.
+   */
+  if (inf->rx_pkt.size != 2) {
+    DBG_ERROR("read reply carries %d bytes, expected 2\n", inf->rx_pkt.size);
+    return -EIO;
   }
+
+  if (inf->rx_pkt.data[1]) {
+    inf->gpio_val |= 1 << offset;
+  } else {
+    inf->gpio_val &= ~(1 << offset);
+  }
+
   DBG_PRINT("read %08X\n", inf->gpio_val);
   return !!(inf->gpio_val & (1 << offset));
 }
