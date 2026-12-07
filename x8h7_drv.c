@@ -59,6 +59,9 @@ struct spidev_data {
   u8                 *x8h7_rxb;
   u16                 fixed_length;
   struct gpio_desc   *flow_ctrl_gpio;
+  /* Received headers rejected by x8h7_pkt_send, by reason. */
+  unsigned long       rx_bad_checksum;
+  unsigned long       rx_oversize;
 };
 
 /*-------------------------------------------------------------------------*/
@@ -380,9 +383,33 @@ static int x8h7_pkt_send(void)
                spidev->x8h7_rxb, len);
 
   hdr = (x8h7_pkthdr_t*)spidev->x8h7_rxb;
-  // @TODO: Add control
+  /* Validate the header before parsing the frame behind it.
+   *
+   * The H7 sets checksum = size ^ 0x5555 on every frame it sends. When it is
+   * not answering, MISO idles high and this reads size 0xFFFF; without the
+   * checks below, pkt_parse would walk that far past the end of x8h7_rxb.
+   *
+   * The size bound is the receive buffer less the frame header, which is the
+   * most the H7 can declare (its enqueue_packet() caps a frame at
+   * SPI_DMA_BUFFER_SIZE - 4). It is deliberately not X8H7_PKT_SIZE, which is
+   * 4 bytes smaller and would discard valid full frames.
+   */
   if (hdr->size) {
-    if (x8h7_dbg) {
+    if ((uint16_t)(hdr->size ^ 0x5555) != hdr->checksum) {
+      spidev->rx_bad_checksum++;
+      printk_ratelimited(KERN_WARNING
+        "x8h7: header checksum %04X does not match size %u (expected %04X)"
+        ", discarded (%lu so far)\n",
+        hdr->checksum, hdr->size, (uint16_t)(hdr->size ^ 0x5555),
+        spidev->rx_bad_checksum);
+    } else if (hdr->size > len - sizeof(x8h7_pkthdr_t)) {
+      spidev->rx_oversize++;
+      printk_ratelimited(KERN_WARNING
+        "x8h7: header claims %u bytes, buffer holds %u, discarded"
+        " (%lu so far)\n",
+        hdr->size, (unsigned)(len - sizeof(x8h7_pkthdr_t)),
+        spidev->rx_oversize);
+    } else if (x8h7_dbg) {
       x8h7_dbg(x8h7_dbg_priv, spidev->x8h7_rxb, hdr->size);
     } else {
       pkt_parse(spidev);
