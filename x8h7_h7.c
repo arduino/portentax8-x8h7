@@ -117,6 +117,55 @@ static int x8h7_h7_pkt_get(struct x8h7_h7_priv *priv)
   return 0;
 }
 
+/* One rx_pkt slot and one counter are shared by every request on this
+ * peripheral. A reply that arrives after its reader's X8H7_RX_TIMEOUT has
+ * expired leaves the counter at 1, and from then on every reader is handed
+ * the answer to the request before its own: the opcode check fails and a
+ * reply that arrived intact is reported as an error.
+ *
+ * Drop replies belonging to earlier requests before sending. Draining after
+ * sending would discard this request's own reply if it was already in.
+ */
+static void x8h7_h7_pkt_flush(struct x8h7_h7_priv *priv)
+{
+  int dropped = 0;
+
+  while (priv->cnt != 0) {
+    priv->cnt--;
+    dropped++;
+  }
+
+  if (dropped)
+    DBG_ERROR("dropped %d stale reply/replies before asking\n", dropped);
+}
+
+/* Wait for a reply carrying the expected peripheral and opcode, discarding
+ * any other, until a wall-clock deadline. A timeout of the inner wait means
+ * "nothing yet" and the loop continues.
+ */
+#define X8H7_H7_REPLY_MS 1500
+
+static int x8h7_h7_pkt_get_matching(struct x8h7_h7_priv *priv,
+                                    uint8_t peripheral, uint8_t opcode)
+{
+  unsigned long deadline = jiffies + msecs_to_jiffies(X8H7_H7_REPLY_MS);
+
+  do {
+    if (x8h7_h7_pkt_get(priv) == 0) {
+      if ((priv->rx_pkt.peripheral == peripheral) &&
+          (priv->rx_pkt.opcode == opcode))
+        return 0;
+
+      DBG_ERROR("discarding a reply for peripheral %d opcode %d while "
+                "waiting for peripheral %d opcode %d\n",
+                priv->rx_pkt.peripheral, priv->rx_pkt.opcode,
+                peripheral, opcode);
+    }
+  } while (time_before(jiffies, deadline));
+
+  return -ETIMEDOUT;
+}
+
 static void x8h7_h7_dbg(void *prv, uint8_t *data, uint16_t len)
 {
   struct x8h7_h7_priv  *priv = (struct x8h7_h7_priv*)prv;
@@ -313,20 +362,22 @@ ssize_t x8h7_read_firmware_version(char * buf, size_t const buf_size)
 {
   struct x8h7_h7_priv * priv = x8h7_h7;
 
+  int rc;
+
+  x8h7_h7_pkt_flush(priv);
   x8h7_pkt_send_sync(X8H7_H7_PERIPH, X8H7_H7_OC_FW_GET, 0, NULL);
-  if (x8h7_h7_pkt_get(priv) < 0)
-    return -ETIMEDOUT;
+  rc = x8h7_h7_pkt_get_matching(priv, X8H7_H7_PERIPH, X8H7_H7_OC_FW_GET);
+  if (rc < 0)
+    return rc;
 
-  if ((priv->rx_pkt.peripheral == X8H7_H7_PERIPH) &&
-      (priv->rx_pkt.opcode == X8H7_H7_OC_FW_GET) &&
-      (priv->rx_pkt.size >= 1)) {
-
-      memcpy(buf,
-             &priv->rx_pkt.data,
-             (priv->rx_pkt.size < buf_size) ? priv->rx_pkt.size : buf_size);
-  } else {
-    return -EFAULT;
+  if (priv->rx_pkt.size < 1) {
+    DBG_ERROR("firmware version reply carries no data\n");
+    return -EIO;
   }
+
+  memcpy(buf,
+         &priv->rx_pkt.data,
+         (priv->rx_pkt.size < buf_size) ? priv->rx_pkt.size : buf_size);
 
   return strlen(buf);
 }
@@ -347,28 +398,35 @@ ssize_t x8h7_read_chip_uid(char * buf, size_t const buf_size)
 {
   struct x8h7_h7_priv * priv = x8h7_h7;
 
+  union x8h7_h7_uid_message msg;
+  size_t copy_len;
+  int i, len, rc;
+
+  x8h7_h7_pkt_flush(priv);
   x8h7_pkt_send_sync(X8H7_H7_PERIPH, X8H7_GET_UID_REQ, 0, NULL);
-  if (x8h7_h7_pkt_get(priv) < 0)
-    return -ETIMEDOUT;
+  rc = x8h7_h7_pkt_get_matching(priv, X8H7_H7_PERIPH, X8H7_GET_UID_RSP);
+  if (rc < 0)
+    return rc;
 
-  if ((priv->rx_pkt.peripheral == X8H7_H7_PERIPH) &&
-      (priv->rx_pkt.opcode == X8H7_GET_UID_RSP) &&
-      (priv->rx_pkt.size >= 1)) {
+  if (priv->rx_pkt.size < 1) {
+    DBG_ERROR("unique identifier reply carries no data\n");
+    return -EIO;
+  }
 
-    int i, len;
-    union x8h7_h7_uid_message msg;
+  /* Bounded by the destination, not by buf_size: sysfs passes PAGE_SIZE, so
+   * a reply declaring 13 to 4095 bytes overran this 12-byte stack buffer.
+   * Cleared first so a short reply cannot print uninitialized stack.
+   */
+  memset(msg.buf, 0, sizeof(msg.buf));
+  copy_len = priv->rx_pkt.size;
+  if (copy_len > sizeof(msg.buf))
+    copy_len = sizeof(msg.buf);
+  memcpy(msg.buf, &priv->rx_pkt.data, copy_len);
 
-    memcpy(msg.buf,
-           &priv->rx_pkt.data,
-           (priv->rx_pkt.size < buf_size) ? priv->rx_pkt.size : sizeof(msg.buf));
-
-    i = 0; len = 0;
-    for (i = 0; (i < sizeof(msg.buf)) && (len < buf_size); i++)
-    {
-      len += snprintf(buf + len, buf_size - len, "%02X", msg.buf[i]);
-    }
-  } else {
-    return -EFAULT;
+  len = 0;
+  for (i = 0; (i < (int)copy_len) && (len < buf_size); i++)
+  {
+    len += snprintf(buf + len, buf_size - len, "%02X", msg.buf[i]);
   }
 
   return strlen(buf);
