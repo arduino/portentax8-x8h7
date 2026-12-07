@@ -69,28 +69,95 @@ static int x8h7_rtc_pkt_get(struct x8h7_rtc *rtc)
   return 0;
 }
 
+/* One reply slot and one counter are shared by the date and the alarm. A
+ * reply that arrives after its reader's X8H7_RX_TIMEOUT has expired leaves
+ * the counter at 1, so the next reader is handed the previous request's
+ * answer. Stale replies are dropped before sending, and the wait runs against
+ * a deadline for a reply with the expected opcode.
+ */
+static void x8h7_rtc_pkt_flush(struct x8h7_rtc *rtc)
+{
+  int dropped = 0;
+
+  while (rtc->rx_cnt != 0) {
+    rtc->rx_cnt--;
+    dropped++;
+  }
+
+  if (dropped)
+    DBG_ERROR("dropped %d stale reply/replies before asking\n", dropped);
+}
+
+/* The date read waits this long for its reply. The alarm read keeps the
+ * original single X8H7_RX_TIMEOUT: current H7 firmware does not answer
+ * GET_ALARM, and the RTC core reads the alarm while registering the device,
+ * so a longer wait there would only delay that failure at every boot.
+ */
+#define X8H7_RTC_REPLY_MS 1500
+
+static int x8h7_rtc_pkt_get_matching(struct x8h7_rtc *rtc, uint8_t opcode,
+                                     unsigned long timeout)
+{
+  unsigned long deadline = jiffies + timeout;
+
+  do {
+    if (x8h7_rtc_pkt_get(rtc) == 0) {
+      if ((rtc->rx_pkt.peripheral == X8H7_RTC_PERIPH) &&
+          (rtc->rx_pkt.opcode == opcode))
+        return 0;
+
+      DBG_ERROR("discarding a reply for opcode %d while waiting for %d\n",
+                rtc->rx_pkt.opcode, opcode);
+    }
+  } while (time_before(jiffies, deadline));
+
+  return -ETIMEDOUT;
+}
+
+/* The STM32 RTC numbers weekdays 1 (Monday) to 7 (Sunday) and the H7
+ * firmware passes the value through unchanged. Linux numbers them 0 (Sunday)
+ * to 6, so without this a Sunday is written as 0, which the RTC does not
+ * define, and read back as 7, which Linux does not.
+ */
+static inline uint8_t x8h7_wday_to_chip(int tm_wday)
+{
+  return (tm_wday == 0) ? 7 : (uint8_t)tm_wday;
+}
+
+static inline int x8h7_wday_from_chip(uint8_t w)
+{
+  return (w == 7) ? 0 : (int)w;
+}
+
 static int x8h7_rtc_read_time(struct device *dev, struct rtc_time *tm)
 {
   struct x8h7_rtc *rtc = dev_get_drvdata(dev);
+  int rc;
 
   DBG_PRINT("\n");
+  x8h7_rtc_pkt_flush(rtc);
   x8h7_pkt_send_sync(X8H7_RTC_PERIPH, X8H7_RTC_GET_DATE, 0, NULL);
-  if (x8h7_rtc_pkt_get(rtc) < 0)
-    return -ETIMEDOUT;
+  rc = x8h7_rtc_pkt_get_matching(rtc, X8H7_RTC_GET_DATE,
+                                 msecs_to_jiffies(X8H7_RTC_REPLY_MS));
+  if (rc < 0)
+    return rc;
 
-  if ((rtc->rx_pkt.peripheral == X8H7_RTC_PERIPH) &&
-      (rtc->rx_pkt.opcode == X8H7_RTC_GET_DATE) &&
-      (rtc->rx_pkt.size == 7)) {
-    tm->tm_sec  = rtc->rx_pkt.data[0x00];
-    tm->tm_min  = rtc->rx_pkt.data[0x01];
-    tm->tm_hour = rtc->rx_pkt.data[0x02];
-    tm->tm_mday = rtc->rx_pkt.data[0x03];
-    tm->tm_mon  = rtc->rx_pkt.data[0x04];
-    tm->tm_year = rtc->rx_pkt.data[0x05] + 100;
-    tm->tm_wday = rtc->rx_pkt.data[0x06];
-  } else {
-    DBG_ERROR("Invalid response\n");
+  /* Returning 0 here would hand the caller whatever its rtc_time already
+   * held, reported as the current time.
+   */
+  if (rtc->rx_pkt.size != 7) {
+    DBG_ERROR("date reply carries %d bytes, expected 7\n", rtc->rx_pkt.size);
+    return -EIO;
   }
+
+  tm->tm_sec  = rtc->rx_pkt.data[0x00];
+  tm->tm_min  = rtc->rx_pkt.data[0x01];
+  tm->tm_hour = rtc->rx_pkt.data[0x02];
+  tm->tm_mday = rtc->rx_pkt.data[0x03];
+  tm->tm_mon  = rtc->rx_pkt.data[0x04];
+  tm->tm_year = rtc->rx_pkt.data[0x05] + 100;
+  tm->tm_wday = x8h7_wday_from_chip(rtc->rx_pkt.data[0x06]);
+
   return 0;
 }
 
@@ -108,7 +175,7 @@ static int x8h7_rtc_set_time(struct device *dev, struct rtc_time *tm)
   data[0x03] = tm->tm_mday;
   data[0x04] = tm->tm_mon ;
   data[0x05] = tm->tm_year - 100;
-  data[0x06] = tm->tm_wday;
+  data[0x06] = x8h7_wday_to_chip(tm->tm_wday);
 
   x8h7_pkt_send_sync(X8H7_RTC_PERIPH, X8H7_RTC_SET_DATE, 7, data);
 
@@ -125,30 +192,33 @@ struct rtc_wkalrm {
 int x8h7_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *wa)
 {
   struct x8h7_rtc *rtc = dev_get_drvdata(dev);
+  int rc;
 
   DBG_PRINT("\n");
 
   wa->enabled = rtc->alarm_enabled;
   wa->pending = rtc->alarm_pending;
 
+  x8h7_rtc_pkt_flush(rtc);
   x8h7_pkt_send_sync(X8H7_RTC_PERIPH, X8H7_RTC_GET_ALARM, 0, NULL);
-  if (x8h7_rtc_pkt_get(rtc) < 0)
-    return -ETIMEDOUT;
+  rc = x8h7_rtc_pkt_get_matching(rtc, X8H7_RTC_GET_ALARM, X8H7_RX_TIMEOUT);
+  if (rc < 0)
+    return rc;
 
-  if ((rtc->rx_pkt.peripheral == X8H7_RTC_PERIPH) &&
-      (rtc->rx_pkt.opcode == X8H7_RTC_GET_ALARM) &&
-      (rtc->rx_pkt.size == 7)) {
-    wa->time.tm_sec  = rtc->rx_pkt.data[0x00];
-    wa->time.tm_min  = rtc->rx_pkt.data[0x01];
-    wa->time.tm_hour = rtc->rx_pkt.data[0x02];
-    wa->time.tm_mday = rtc->rx_pkt.data[0x03];
-    wa->time.tm_mon  = rtc->rx_pkt.data[0x04];
-    wa->time.tm_year = rtc->rx_pkt.data[0x05] + 100;
-    wa->time.tm_wday = rtc->rx_pkt.data[0x06];
-  } else {
-    DBG_ERROR("Invalid response\n");
+  if (rtc->rx_pkt.size != 7) {
+    DBG_ERROR("alarm reply carries %d bytes, expected 7\n", rtc->rx_pkt.size);
+    return -EIO;
   }
-  return rtc_valid_tm(&wa->time);;
+
+  wa->time.tm_sec  = rtc->rx_pkt.data[0x00];
+  wa->time.tm_min  = rtc->rx_pkt.data[0x01];
+  wa->time.tm_hour = rtc->rx_pkt.data[0x02];
+  wa->time.tm_mday = rtc->rx_pkt.data[0x03];
+  wa->time.tm_mon  = rtc->rx_pkt.data[0x04];
+  wa->time.tm_year = rtc->rx_pkt.data[0x05] + 100;
+  wa->time.tm_wday = x8h7_wday_from_chip(rtc->rx_pkt.data[0x06]);
+
+  return rtc_valid_tm(&wa->time);
 }
 
 int x8h7_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *wa)
@@ -166,7 +236,7 @@ int x8h7_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *wa)
   data[0x03] = wa->time.tm_mday;
   data[0x04] = wa->time.tm_mon ;
   data[0x05] = wa->time.tm_year - 100;
-  data[0x06] = wa->time.tm_wday;
+  data[0x06] = x8h7_wday_to_chip(wa->time.tm_wday);
 
   x8h7_pkt_send_sync(X8H7_RTC_PERIPH, X8H7_RTC_SET_ALARM, 7, data);
 
