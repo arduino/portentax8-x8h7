@@ -75,11 +75,22 @@ static int x8h7_pwm_pkt_get(struct x8h7_pwm_chip *pwm, unsigned int timeout)
                                          pwm->cnt != 0,
                                          timeout);
   if (!ret) {
-    DBG_ERROR("timeout expired");
+    DBG_ERROR("timeout expired waiting for a capture reply\n");
     return -1;
   }
   pwm->cnt--;
   return 0;
+}
+
+/* A reply that arrives after its request timed out leaves this counter at 1,
+ * so the next capture returns at once with the previous capture's values.
+ */
+static void x8h7_pwm_pkt_flush(struct x8h7_pwm_chip *pwm)
+{
+  if (pwm->cnt != 0) {
+    DBG_ERROR("dropping %d stale reply/replies before asking\n", pwm->cnt);
+    pwm->cnt = 0;
+  }
 }
 
 static int x8h7_pwm_enable(struct pwm_chip *chip, struct pwm_device *pwm)
@@ -118,11 +129,15 @@ static int x8h7_pwm_capture(struct pwm_chip *chip, struct pwm_device *pwm,
   struct x8h7_pwm_chip *x8h7 = to_x8h7_pwm_chip(chip);
 
   //@TODO: period_ns must be greater than 953
+  x8h7_pwm_pkt_flush(x8h7);
   x8h7_pkt_send_sync(X8H7_PWM_PERIPH, pwm->hwpwm | 0x60, sizeof(x8h7->pkt), &x8h7->pkt);
 
-  x8h7->pkt.duty = 0;
-  x8h7->pkt.period = 0;
-
+  /* duty and period are not zeroed here. They were, after the send, so a
+   * reply the hook delivered in between was overwritten and returned as a
+   * capture of 0/0. Zeroing before the send would change the request, which
+   * carries this structure as its payload. On timeout the caller gets an
+   * error and does not read them.
+   */
   if (x8h7_pwm_pkt_get(x8h7, timeout) < 0)
     return -ETIMEDOUT;
 
