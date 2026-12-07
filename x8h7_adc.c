@@ -79,20 +79,43 @@ static int x8h7_adc_pkt_get(struct x8h7_adc *adc, unsigned int ch)
                                          adc->val[ch].cnt != 0,
                                          X8H7_RX_TIMEOUT);
   if (!ret) {
-    DBG_ERROR("timeout expired");
-    return -1;
+    DBG_ERROR("timeout expired on channel %u\n", ch);
+    return -ETIMEDOUT;
   }
   adc->val[ch].cnt--;
   return 0;
 }
 
-static int x8h7_adc_read_chan(struct x8h7_adc *adc, unsigned int ch)
+/* A reply that arrives after its request timed out leaves this channel's
+ * counter at 1, so the next read returns at once with the previous sample.
+ * Drop it before asking, so the wait below is for this request's reply.
+ */
+static void x8h7_adc_pkt_flush(struct x8h7_adc *adc, unsigned int ch)
 {
-  x8h7_pkt_send_sync(X8H7_ADC_PERIPH, ch + 1, 0, NULL);
-  if (x8h7_adc_pkt_get(adc, ch) < 0)
-    return -ETIMEDOUT;
+  if (adc->val[ch].cnt != 0) {
+    DBG_ERROR("dropping %d stale reply/replies on channel %u before asking\n",
+              adc->val[ch].cnt, ch);
+    adc->val[ch].cnt = 0;
+  }
+}
 
-  return adc->val[ch].val;
+/* The sample and the status are returned separately. Returned through one
+ * int, -ETIMEDOUT (-110) was tested against -1 by the caller, so a timed-out
+ * read reached userspace as a successful reading of -110.
+ */
+static int x8h7_adc_read_chan(struct x8h7_adc *adc, unsigned int ch,
+                              uint16_t *out)
+{
+  int ret;
+
+  x8h7_adc_pkt_flush(adc, ch);
+  x8h7_pkt_send_sync(X8H7_ADC_PERIPH, ch + 1, 0, NULL);
+  ret = x8h7_adc_pkt_get(adc, ch);
+  if (ret < 0)
+    return ret;
+
+  *out = adc->val[ch].val;
+  return 0;
 }
 
 static int x8h7_adc_read_raw(struct iio_dev *indio_dev,
@@ -102,14 +125,19 @@ static int x8h7_adc_read_raw(struct iio_dev *indio_dev,
   struct x8h7_adc *adc = iio_priv(indio_dev);
 
   switch (mask) {
-  case IIO_CHAN_INFO_RAW:
+  case IIO_CHAN_INFO_RAW: {
+    uint16_t raw = 0;
+    int ret;
+
     mutex_lock(&adc->lock);
-    *val = x8h7_adc_read_chan(adc, chan->channel);
+    ret = x8h7_adc_read_chan(adc, chan->channel, &raw);
     mutex_unlock(&adc->lock);
-    if (*val == -1) {
-      return -EIO;
+    if (ret < 0) {
+      return ret;
     }
+    *val = raw;
     return IIO_VAL_INT;
+  }
 
   case IIO_CHAN_INFO_SCALE:
     *val = 1; // regulator_get_voltage(adc->vref) / 1000;
