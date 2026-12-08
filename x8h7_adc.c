@@ -168,8 +168,19 @@ static int x8h7_adc_probe(struct platform_device *pdev)
   return 0;
 }
 
+/*
+ * This was empty, so the industrial I/O device stayed registered after the
+ * unload with `info` pointing at x8h7_adc_info in this module's memory, and
+ * the receive hook stayed attached to x8h7_adc_hook. A read of an ADC
+ * attribute, or an ADC package from the coprocessor, then ran freed code.
+ * The hook goes first so no package lands in a device being torn down.
+ */
 static int x8h7_adc_remove(struct platform_device *pdev)
 {
+  struct iio_dev *indio_dev = platform_get_drvdata(pdev);
+
+  x8h7_hook_set(X8H7_ADC_PERIPH, NULL, NULL);
+  iio_device_unregister(indio_dev);
   return 0;
 }
 

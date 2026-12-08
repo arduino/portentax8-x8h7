@@ -633,9 +633,44 @@ static int x8h7_gpio_probe(struct platform_device *pdev)
   return 0;
 }
 
+/*
+ * Undo what probe registered outside devres.
+ *
+ * - The interrupt domain stays on the global domain list with `ops` pointing
+ *   into this module. Every later lookup walks that list, including the one
+ *   spi_probe makes (of_irq_get) when x8h7_drv is loaded again, which then
+ *   faults in irq_find_matching_fwspec.
+ * - The mapped interrupts point at x8h7_gpio_irq_chip, also in this module,
+ *   and are disposed before the domain is removed.
+ * - The receive hook and the work queue: a GPIO package after the unload
+ *   would call x8h7_gpio_hook and queue gpio_irq_work_func, both freed.
+ *
+ * Order is the reverse of an interrupt's path: hook, then queue, then the
+ * mappings and the domain. The GPIO chip is devres and goes after this
+ * returns; x8h7_gpio_to_irq refuses a NULL domain in that window.
+ */
 static int x8h7_gpio_remove(struct platform_device *pdev)
 {
-//  struct x8h7_gpio_info *inf = platform_get_drvdata(pdev);
+  struct x8h7_gpio_info *inf = platform_get_drvdata(pdev);
+  int i;
+
+  x8h7_hook_set(X8H7_GPIO_PERIPH, NULL, NULL);
+
+  if (inf->workqueue) {
+    destroy_workqueue(inf->workqueue);
+    inf->workqueue = NULL;
+  }
+
+  if (inf->irq) {
+    for (i = 0; i < X8H7_GPIO_NUM; i++) {
+      unsigned int virq = irq_find_mapping(inf->irq, i);
+
+      if (virq)
+        irq_dispose_mapping(virq);
+    }
+    irq_domain_remove(inf->irq);
+    inf->irq = NULL;
+  }
 
   return 0;
 }

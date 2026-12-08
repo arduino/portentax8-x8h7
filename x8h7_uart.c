@@ -664,11 +664,17 @@ static int x8h7_uart_remove(struct platform_device *pdev)
 {
   struct x8h7_uart_port *sport = platform_get_drvdata(pdev);
 
+  /*
+   * The queue was destroyed while the port could still queue transmit work
+   * on it and the hook could still deliver to it. Hook first, so nothing
+   * arrives; then the port, which ends transmission; the queue last, which
+   * runs anything already queued. release_port also detaches the hook; this
+   * does it before the port goes.
+   */
+  x8h7_hook_set(X8H7_UART_PERIPH, NULL, NULL);
+  uart_remove_one_port(&x8h7_uart, &sport->port);
   DBG_PRINT("destroying work queue\n");
   destroy_workqueue(sport->workqueue);
-  if (sport) {
-    uart_remove_one_port(&x8h7_uart, &sport->port);
-  }
   return 0;
 }
 

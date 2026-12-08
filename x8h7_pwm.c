@@ -202,6 +202,9 @@ static int x8h7_pwm_remove(struct platform_device *pdev)
 {
   struct x8h7_pwm_chip *x8h7_pwm = platform_get_drvdata(pdev);
 
+  /* The hook was left attached to x8h7_pwm_hook, so a PWM package after the
+   * unload ran freed code. Detached before the chip goes. */
+  x8h7_hook_set(X8H7_PWM_PERIPH, NULL, NULL);
   pwmchip_remove(&x8h7_pwm->chip);
 
   return 0;
