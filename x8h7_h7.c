@@ -482,6 +482,21 @@ static int x8h7_h7_remove(struct platform_device *pdev)
   struct x8h7_h7_priv *priv = platform_get_drvdata(pdev);
 
   x8h7_hook_set(X8H7_H7_PERIPH, NULL, NULL);
+  /* The debug ioctl attaches x8h7_h7_dbg to every transfer. Unloaded in
+   * debug mode, the bridge driver would keep calling it. This module is the
+   * only setter, so clearing it unconditionally detaches nothing else. */
+  x8h7_dbg_set(NULL, NULL);
+  /* /sys/kernel/x8h7_firmware outlived the module with show functions in
+   * freed text: the next probe could not create it, and the first read of
+   * `version` after a reload ran freed code. */
+  if (kobj_ref_x8h7_firmware_version) {
+    sysfs_remove_file(kobj_ref_x8h7_firmware_version,
+                      &x8h7_chip_uid_attr.attr);
+    sysfs_remove_file(kobj_ref_x8h7_firmware_version,
+                      &x8h7_firmware_version_attr.attr);
+    kobject_put(kobj_ref_x8h7_firmware_version);
+    kobj_ref_x8h7_firmware_version = NULL;
+  }
   cdev_del(&priv->cdev);
   device_destroy(priv->cl, priv->dev_num);
   class_destroy(priv->cl);

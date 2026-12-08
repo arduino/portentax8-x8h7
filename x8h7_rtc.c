@@ -231,6 +231,17 @@ out:
   return err;
 }
 
+/*
+ * There was no remove at all. The clock device is devres and went with the
+ * driver, but the receive hook stayed attached to x8h7_rtc_hook, so an RTC
+ * package after the unload ran freed code.
+ */
+static int x8h7_rtc_remove(struct platform_device *pdev)
+{
+  x8h7_hook_set(X8H7_RTC_PERIPH, NULL, NULL);
+  return 0;
+}
+
 static const struct of_device_id x8h7_rtc_dt_ids[] = {
   { .compatible = "portenta,x8h7_rtc", },
   { /* sentinel */ },
@@ -242,7 +253,8 @@ static struct platform_driver x8h7_rtc_driver = {
     .name           = DRIVER_NAME,
     .of_match_table = of_match_ptr(x8h7_rtc_dt_ids),
   },
-  .probe = x8h7_rtc_probe,
+  .probe  = x8h7_rtc_probe,
+  .remove = x8h7_rtc_remove,
 };
 
 module_platform_driver(x8h7_rtc_driver);

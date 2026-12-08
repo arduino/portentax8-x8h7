@@ -36,6 +36,7 @@
 #include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/interrupt.h>
+#include <linux/irq.h>
 
 #include <linux/spi/spi.h>
 #include <linux/spi/spidev.h>
@@ -59,6 +60,8 @@ struct spidev_data {
   u8                 *x8h7_rxb;
   u16                 fixed_length;
   struct gpio_desc   *flow_ctrl_gpio;
+  /* Trigger type of spi->irq as the device tree mapped it, restored at remove */
+  unsigned int        irq_dt_type;
 };
 
 /*-------------------------------------------------------------------------*/
@@ -397,24 +400,42 @@ static int x8h7_pkt_send(void)
 }
 
 /**
+ * Hooks are called from x8h7_pkt_send, which always runs under
+ * spidev->lock. Taking the lock here means that once a module has detached
+ * its hook, no call into it is still running on another core, so the module
+ * can be unloaded. No hook calls this, so it cannot deadlock against the
+ * parse.
  */
 int x8h7_hook_set(uint8_t idx, x8h7_hook_t hook, void *priv)
 {
+  struct spidev_data *spidev = x8h7_spidev;
+
   if (idx >= X8H7_PERIPH_NUM) {
     return -1;
   }
+  if (spidev)
+    mutex_lock(&spidev->lock);
   x8h7_hook[idx] = hook;
   x8h7_hook_priv[idx] = priv;
+  if (spidev)
+    mutex_unlock(&spidev->lock);
   return 0;
 }
 EXPORT_SYMBOL_GPL(x8h7_hook_set);
 
 /**
+ * Under the lock for the same reason as x8h7_hook_set.
  */
 int x8h7_dbg_set(void (*hook)(void*, uint8_t*, uint16_t), void *priv)
 {
+  struct spidev_data *spidev = x8h7_spidev;
+
+  if (spidev)
+    mutex_lock(&spidev->lock);
   x8h7_dbg = hook;
   x8h7_dbg_priv = priv;
+  if (spidev)
+    mutex_unlock(&spidev->lock);
   return 0;
 }
 EXPORT_SYMBOL_GPL(x8h7_dbg_set);
@@ -497,23 +518,28 @@ static int x8h7_probe(struct spi_device *spi)
   /* Configure interrupt request */
   if (spi->irq > 0) {
     int ret;
+    /* Read before the request rewrites it; remove puts it back. */
+    spidev->irq_dt_type = irq_get_trigger_type(spi->irq);
     ret = devm_request_threaded_irq(&spi->dev, spi->irq,
                                     NULL, x8h7_threaded_isr,
                                     IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
                                     "x8h7", spidev);
     if (ret) {
-      DBG_ERROR("Failed request IRQ #%d\n", spi->irq);
+      dev_err(&spi->dev, "request of irq %d failed (%d)\n", spi->irq, ret);
       status = -ENODEV;
+    } else {
+      DBG_PRINT("IRQ request irq %d OK\n", spi->irq);
     }
-    DBG_PRINT("IRQ request irq %d OK\n", spi->irq);
   }
 
-  x8h7_spidev = spidev;
-
-  if (status == 0)
+  /* Published only on success: on failure spidev is freed below, and a
+   * global left pointing at it is dereferenced by the next send. */
+  if (status == 0) {
+    x8h7_spidev = spidev;
     spi_set_drvdata(spi, spidev);
-  else
+  } else {
     kfree(spidev);
+  }
 
   return status;
 }
@@ -521,6 +547,22 @@ static int x8h7_probe(struct spi_device *spi)
 static void x8h7_remove(struct spi_device *spi)
 {
   struct spidev_data	*spidev = spi_get_drvdata(spi);
+
+  if (spi->irq > 0) {
+    /* devres would release the interrupt after this function returns, so a
+     * request in that window would run x8h7_threaded_isr on the spidev freed
+     * below. devm_free_irq waits for a running handler to finish. */
+    devm_free_irq(&spi->dev, spi->irq, spidev);
+    /* The request above rewrote the mapping's type to falling-edge, and
+     * freeing the handler leaves it so. Where the device tree declares
+     * another type, the next probe's lookup is refused as a type mismatch
+     * and spi->irq is 0, so the reloaded driver gets no interrupt. */
+    if (spidev->irq_dt_type != IRQ_TYPE_NONE)
+      irq_set_irq_type(spi->irq, spidev->irq_dt_type);
+  }
+
+  /* No transfer can run now; the hook setters must not find spidev again. */
+  x8h7_spidev = NULL;
 
   /* make sure ops on existing fds can abort cleanly */
   kfree(spidev);
